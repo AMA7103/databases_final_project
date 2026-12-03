@@ -39,3 +39,11 @@
 **Rationale:** Cancelled orders should not count as purchases, but they still belong in the total number of orders. A different headphones product can legitimately be bought alongside the anchor product, so excluding the entire category missed valid combinations. Counting distinct orders prevents multiple matching items from inflating co-purchase frequency.
 
 **Reflected in:** [queries/queries.py](../queries/queries.py), in `q12` and `q13`, and [submission/performance_evaluation.md](performance_evaluation.md).
+
+## December 2, 2026 — Index for active carts
+
+**Change:** Added `idx_carts_status` on `carts(status)` and ran Task 7 three times to compare against its recorded pre-index benchmark.
+
+**Rationale:** The earlier plan scanned all carts to find the small active subset, even though the query already met the two-second limit. The new index changed cart access from a full scan to an indexed lookup, and the measured median fell from 26.487 ms to 15.982 ms, a 39.7% reduction against the earlier-session baseline. The extra storage and index maintenance are a reasonable trade-off for reducing work on active-cart reads.
+
+**Reflected in:** [schema/mysql.sql](../schema/mysql.sql) and [submission/performance_evaluation.md](performance_evaluation.md).

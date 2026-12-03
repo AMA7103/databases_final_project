@@ -84,6 +84,7 @@ CREATE TABLE IF NOT EXISTS carts (
     updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)
         ON UPDATE CURRENT_TIMESTAMP(6),
     INDEX idx_carts_user_status (user_id, status),
+    INDEX idx_carts_status (status),
     INDEX idx_carts_created (created_at),
     CONSTRAINT fk_carts_user FOREIGN KEY (user_id)
         REFERENCES users(user_id)

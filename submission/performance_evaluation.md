@@ -2,9 +2,9 @@
 
 ## Results
 
-Measured at 2026-11-24T02:14:22.961048+00:00. Dataset counts were checked before timing: 10,000 users, 5,000 products, 100,000 orders, 500,000 events.
+The original benchmark was measured at 2026-11-24T02:14:22.961048+00:00. Task 7 was measured again on December 2, 2026 after adding a status index; its row below shows the new timings. Dataset counts were checked before timing: 10,000 users, 5,000 products, 100,000 orders, 500,000 events.
 
-Each task was executed three times sequentially using `time.perf_counter()`, without a separate warm-up. Timings include fetching all results and application-side combination, grouping, and sorting. Connection creation, dataset-count checks, execution-plan collection, and result formatting are excluded. Lightweight query recording was enabled to capture the exact statements used. Plans were collected separately after each task’s three timed runs.
+Each task was executed three times sequentially using `time.perf_counter()`, without a separate warm-up. Timings include fetching all results and application-side combination, grouping, and sorting. Connection creation, dataset-count checks, execution-plan collection, and result formatting are excluded. The original benchmark used lightweight query recording to capture the exact statements; the Task 7 follow-up called the same query function directly. Plans were collected separately after each task’s three timed runs.
 
 | # | Task | Stores | Run 1 (ms) | Run 2 (ms) | Run 3 (ms) | Median (ms) | Rows returned | Within 2 s |
 |---|---|---|---|---|---|---|---|---|
@@ -14,7 +14,7 @@ Each task was executed three times sequentially using `time.perf_counter()`, wit
 | 4 | Fashion products in blue or size Large | MySQL | 12.548 | 11.657 | 11.991 | 11.991 | 625 | Yes |
 | 5 | Page-view count per product | MongoDB, MySQL | 58.321 | 54.596 | 56.899 | 56.899 | 5,000 | Yes |
 | 6 | Sarah's search terms (30 days) by frequency and time of day | MongoDB | 0.792 | 0.494 | 0.473 | 0.494 | 4 | Yes |
-| 7 | Active carts: device, item count, total | MySQL | 31.051 | 23.821 | 26.487 | 26.487 | 3,647 | Yes |
+| 7 | Active carts: device, item count, total | MySQL | 17.370 | 14.741 | 15.982 | 15.982 | 3,647 | Yes |
 | 8 | Sarah's orders with items, payment, shipping, status | MySQL | 1.274 | 1.160 | 0.964 | 1.160 | 13 | Yes |
 | 9 | Sarah's returns | MySQL | 0.822 | 0.664 | 0.658 | 0.664 | 2 | Yes |
 | 10 | Average days between Sarah's purchases | MySQL | 0.688 | 0.597 | 0.564 | 0.597 | 1 | Yes |
@@ -22,7 +22,7 @@ Each task was executed three times sequentially using `time.perf_counter()`, wit
 | 12 | Top 3 products bought with headphones | Neo4j | 235.025 | 62.667 | 43.653 | 62.667 | 3 | Yes |
 | 13 | Days since last purchase and order count, per user | MySQL | 85.689 | 82.304 | 83.893 | 83.893 | 10,000 | Yes |
 
-All medians are below 2,000 ms; no threshold-triggered optimization or second benchmark was necessary. The query corrections address semantics rather than a measured performance bottleneck.
+All medians are below 2,000 ms. Task 7 still had an avoidable full-table scan, so we added a status index and measured it again. Its median fell from 26.487 ms to 15.982 ms (39.7% lower); the before-and-after timings and plans are included under Query 7.
 
 ## Assumptions
 
@@ -38,7 +38,7 @@ All medians are below 2,000 ms; no threshold-triggered optimization or second be
 
 ## Queries, answers, and execution plans
 
-Answers below come from the third timed run. Tasks with at most 13 returned records show the complete answer; larger outputs show the first three records in query order and the full record count. Nested variant and item lists in displayed records are complete. Monetary decimals and timestamps are rendered as strings to preserve their values; MySQL timestamps are UTC by project convention.
+Answers below come from the third timed run of the original benchmark. Task 7 retains that original result sample; the follow-up returned the same count of 3,647 carts. Tasks with at most 13 returned records show the complete answer; larger outputs show the first three records in query order and the full record count. Nested variant and item lists in displayed records are complete. Monetary decimals and timestamps are rendered as strings to preserve their values; MySQL timestamps are UTC by project convention.
 
 MySQL plans use `EXPLAIN` with the executed SQL and parameters. MongoDB plans use `explain` with `executionStats`. Neo4j uses `PROFILE`, which executes a separate plan-collection run outside the three timed runs. Redis has no execution planner. Long arrays in plan output are shortened after ten elements and explicitly marked; execution counters are unchanged. MongoDB server metadata is omitted.
 
@@ -1452,6 +1452,32 @@ MongoDB retrieves Sarah’s recent searches through the user/type/time filter. P
 
 MySQL left joins active carts to items and variants, preserving empty carts and summing quantities and current prices.
 
+**Before:** The original plan scanned the whole `carts` table (`type: ALL`, no selected index, 105,728 estimated rows) to find 3,647 active carts. The existing `(user_id, status)` index did not provide a direct lookup for a filter on status alone. This was unnecessary work even though the query already met the two-second target.
+
+**Change:** Added a separate status index, also recorded in `schema/mysql.sql`:
+
+```sql
+CREATE INDEX idx_carts_status ON carts(status);
+```
+
+**After:** MySQL selected `idx_carts_status` with `ref` access and 3,647 estimated matching rows. The joins still use primary keys, and the plan still includes a temporary table and filesort. The index reduced work in finding active carts; it did not change the query or its output columns.
+
+| Measurement | Before: original benchmark | After: December 2 |
+|---|---|---|
+| Run 1 (ms) | 31.051 | 17.370 |
+| Run 2 (ms) | 23.821 | 14.741 |
+| Run 3 (ms) | 26.487 | 15.982 |
+| Median (ms) | 26.487 | 15.982 |
+| Returned carts | 3,647 | 3,647 |
+| Cart access type | ALL | ref |
+| Selected cart index | None | idx_carts_status |
+| Estimated cart rows | 105,728 | 3,647 |
+
+The measured median was 10.505 ms lower, a 39.7% reduction (about 1.66 times faster). These measurements were taken in different sessions, using the recorded baseline rather than rerunning it immediately before the change, so cache and system conditions may account for part of the difference. The plan change independently confirms that MySQL now uses the index instead of a full cart scan; row counts in `EXPLAIN` are estimates, not measured rows read.
+
+**Trade-off:** The index takes extra storage and must be maintained when carts are inserted, deleted, or change status. That cost is reasonable for this query because only a small fraction of carts are active.
+
+
 <details>
 <summary>Results: 3,647 records; first three records shown.</summary>
 
@@ -1484,7 +1510,7 @@ MySQL left joins active carts to items and variants, preserving empty carts and 
 </details>
 
 <details>
-<summary>MySQL query and execution plan</summary>
+<summary>Before: MySQL query and execution plan</summary>
 
 ```sql
 SELECT c.cart_id, c.user_id, c.last_device,
@@ -1513,6 +1539,60 @@ SELECT c.cart_id, c.user_id, c.last_device,
     "rows": 105728,
     "filtered": 33.33,
     "Extra": "Using where; Using temporary; Using filesort"
+  },
+  {
+    "id": 1,
+    "select_type": "SIMPLE",
+    "table": "i",
+    "partitions": null,
+    "type": "ref",
+    "possible_keys": "PRIMARY",
+    "key": "PRIMARY",
+    "key_len": "8",
+    "ref": "ecommerce.c.cart_id",
+    "rows": 1,
+    "filtered": 100.0,
+    "Extra": null
+  },
+  {
+    "id": 1,
+    "select_type": "SIMPLE",
+    "table": "v",
+    "partitions": null,
+    "type": "eq_ref",
+    "possible_keys": "PRIMARY",
+    "key": "PRIMARY",
+    "key_len": "8",
+    "ref": "ecommerce.i.variant_id",
+    "rows": 1,
+    "filtered": 100.0,
+    "Extra": null
+  }
+]
+```
+
+</details>
+
+<details>
+<summary>After: MySQL execution plan with idx_carts_status</summary>
+
+The same SELECT above was run with EXPLAIN after adding the index.
+
+```json
+[
+  {
+    "id": 1,
+    "select_type": "SIMPLE",
+    "table": "c",
+    "partitions": null,
+    "type": "ref",
+    "possible_keys": "idx_carts_status",
+    "key": "idx_carts_status",
+    "key_len": "1",
+    "ref": "const",
+    "rows": 3647,
+    "filtered": 100.0,
+    "Extra": "Using index condition; Using temporary; Using filesort"
   },
   {
     "id": 1,
